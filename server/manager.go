@@ -142,6 +142,7 @@ type Task struct {
 // updateLifecycle instead of reading or writing the corresponding Task fields
 // directly after the task has been published by Manager.
 type taskLifecycleState struct {
+	PlanQuietMode  bool
 	Name           string
 	PinnedAt       int64
 	Status         string
@@ -217,8 +218,16 @@ func (t *Task) setGoal(goal string) {
 	t.Goal = goal
 }
 
+// Read just the live switch without copying the lifecycle slices on each edge.
+func (t *Task) planQuietMode() bool {
+	t.lifecycleMu.RLock()
+	defer t.lifecycleMu.RUnlock()
+	return t.PlanQuietMode
+}
+
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
+		PlanQuietMode:  t.PlanQuietMode,
 		Name:           t.Name,
 		PinnedAt:       t.PinnedAt,
 		Status:         t.Status,
@@ -244,6 +253,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.lifecycleMu.Lock()
 	state := t.lifecycleSnapshotLocked()
 	update(&state)
+	t.PlanQuietMode = state.PlanQuietMode
 	t.Name = state.Name
 	t.PinnedAt = state.PinnedAt
 	t.Status = state.Status
@@ -737,6 +747,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			// made by the task egress policy.
 			agent.SetSandboxRecordingProxy(tr.ProxyAddr(), tr.PinUpstream)
 			agent.SetRecordingProxyTaskURL(tr.TaskProxyURL)
+			agent.SetRecordingProxyPanelURL(tr.PanelProxyURL)
 			go func() {
 				log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
 				if err := tr.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -776,7 +787,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	if v, ok, _ := pg.GetSetting(settingWebSearchProxy); ok {
 		m.webSearchProxy = v
 	}
-	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
+	m.enrich = enrich.New(m.assets, m.PanelProxyAddr, 4)
 	// Panel-side asset probes are agent-triggered: while the sandbox is required,
 	// they leave through the task's sandbox egress policy, as WebFetch and custom
 	// HTTP tools do, instead of the recording proxy that has no destination check.
@@ -1193,6 +1204,20 @@ func (m *Manager) ProxyAddr() string {
 	return m.globalProxy
 }
 
+// PanelProxyAddr returns the proxy URL for internal loopback panel callers
+// (such as asset enrichment and standalone chat agents): the authenticated
+// recording proxy URL while capture is on, otherwise the configured global
+// egress proxy (or ""). Never persist or return this URL in API responses or
+// prompts because it carries internal loopback authentication credentials.
+func (m *Manager) PanelProxyAddr() string {
+	if m.traffic != nil && m.TrafficEnabled() {
+		return m.traffic.PanelProxyURL()
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.globalProxy
+}
+
 // toolUsesProxy reports whether a custom tool's own configuration sends its
 // traffic through a proxy. That call cannot enforce an approved IP, so the
 // target gate treats its pins as name-only. A recording-proxy tool is also
@@ -1378,6 +1403,9 @@ func (m *Manager) Close() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
+		if agent.SandboxProxyHop(m.traffic.ProxyAddr()) != "" {
+			agent.SetSandboxRecordingProxy("", nil)
+		}
 		m.traffic.Close()
 	}
 	return m.pg.Close()
@@ -1514,10 +1542,8 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		state.PlanQuietMode = updated.PlanQuietMode
 	})
-	// Live switch (#86): runRound reads the flag per round, so the next
-	// planning round (edge or heartbeat) already respects the new value.
-	task.PlanQuietMode = updated.PlanQuietMode
 	// Turbo: the committed flag is what a decision is checked against, so a
 	// switch off holds from the commit above even before this store.
 	task.turbo.Store(updated.Turbo)
