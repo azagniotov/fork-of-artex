@@ -429,7 +429,7 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					continue
 				}
 				results = append(results, result{Index: i, ID: id, Type: typ})
-				t.writes.Assets++
+				t.countWrite(&t.writes.Assets)
 				t.anchorOwner(id)
 				// Auto-completion is triggered only for an asset that was actually
 				// written: a gated or failed item must not be resolved or probed.
@@ -775,7 +775,7 @@ func splitLines(s string) []string {
 // WorkerTools returns the tool set for a work agent.
 func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.networkAccess(), t.getIntentContext(),
+		t.networkAccess(), t.pathAccess(), t.getIntentContext(),
 		// list_findings stays: check the task's confirmed findings before reporting, to
 		// avoid reporting the same finding twice.
 		t.listFindings(),
@@ -804,6 +804,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// report "not configured" instead of failing when the service is absent.
 		t.ghidraStatus(), t.ghidraAnalyze(), t.ghidraJob(), t.ghidraFunctions(),
 		t.ghidraDecompile(), t.ghidraStrings(), t.ghidraAttackSurface(),
+		t.ghidraSummary(), t.ghidraImports(), t.ghidraXrefs(), t.ghidraJobs(), t.ghidraCancel(),
 		// Cross-work review: a worker can also reuse other works' observations to avoid
 		// duplicate work.
 		// search_all_worker_traces: no need to know an intent_id first — fish out matching
@@ -817,10 +818,13 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// knowledge_lookup: cite a stable ATT&CK/WSTG/CWE id when reporting a
 		// finding or a fact, or look up a test while executing an intent.
 		t.knowledgeLookup(),
+		t.cveLookup(),
 		// lease_status: check live per-host mutation leases before hitting lease conflicts.
 		t.leaseStatus(),
 		t.waitForLease(),
 		t.taskBriefTool(),
+		// py_exec: a Python interpreter that keeps its state between calls (py_exec.go).
+		t.pyExec(),
 		// The following tools are still [not given] to workers, reserved for
 		// planner/main (reading context, cross-work retrospection are planning duties; a
 		// worker only executes and writes back its single intent):
@@ -831,7 +835,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 // MainAgentTools returns the human-interface tool set.
 func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.networkAccess(), t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
+		t.networkAccess(), t.pathAccess(), t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
 		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work: the human can inject a course-correction instruction into a running
@@ -861,7 +865,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 // The coverage-only tools are excluded: every instance here is task-less by
 // construction, so record_coverage/list_untested_assets can only answer
 // "requires a task context". Registering them would re-inject the tool into a
-// run whose own ToolSet deliberately dropped it (coverage_enabled=false).
+// run whose own ToolSet deliberately dropped it (coverage_enabled=false). The
+// ghidra_* tools stay out for the same reason while no sidecar is configured.
 func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
@@ -875,5 +880,5 @@ func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 			out = append(out, tool)
 		}
 	}
-	return out
+	return t.DropUnconfiguredGhidraTools(out)
 }
